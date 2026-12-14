@@ -1,0 +1,30 @@
+name: proxmox-backup-client
+
+services:
+  backup:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      platforms:
+        - linux/amd64
+    image: proxmox-backup-client:local
+    # The bundled proxmox-backup-client is an x86_64 static binary; run it
+    # through qemu binfmt on aarch64 hosts.
+    platform: linux/amd64
+    environment:
+      ENV_FILE: /config/.env
+      LOG_DIR: /logs
+    volumes:
+      # Config directory (contains .env), read-only.
+      - ./:/config:ro
+      # Backup sources from .env are absolute paths under this root. Mount it
+      # read-only at the same path so BACKUPS_* entries resolve unchanged.
+      - ${BACKUP_ROOT:-/home/ubuntu/docker}:/home/ubuntu/docker:ro
+      # Job logs.
+      - ./logs:/logs
+      # Client cache (index/cert data) so it does not re-download each run.
+      - pbs-cache:/root/.cache
+    restart: "no"
+
+volumes:
+  pbs-cache:

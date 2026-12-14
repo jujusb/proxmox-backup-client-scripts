@@ -1,0 +1,190 @@
+#!/usr/bin/env bash
+# Backs up the folders listed in .env (BACKUPS_<NAME>=<path>) to a Proxmox Backup
+# Server using the native proxmox-backup-client found on PATH.
+# Install the client first with: sudo ./install-pbs-client-linux.sh
+#
+# Backup layout (see the BACKUPS_* rules below):
+#   BACKUPS_<NAME>=<path>          one backup "<name>" in the base namespace
+#   BACKUPS_<NAME>_*=<path>        one backup per immediate subfolder "<sub>",
+#                                  in namespace "<base>/<name>"
+#   BACKUPS_<NAME>_*_*=<path>      one backup per sub-subfolder "<subsub>", in
+#                                  namespace "<base>/<name>/<sub>"
+set -Eeuo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ENV_FILE="${ENV_FILE:-$SCRIPT_DIR/.env}"
+
+if ! command -v proxmox-backup-client >/dev/null 2>&1; then
+    echo "ERROR: proxmox-backup-client not found in PATH."
+    echo "       Install it with: sudo $SCRIPT_DIR/install-pbs-client-linux.sh"
+    exit 1
+fi
+
+if [[ ! -f "$ENV_FILE" ]]; then
+    echo "ERROR: Config file not found: $ENV_FILE"
+    echo "       Copy .env.example to .env and fill in the values."
+    exit 1
+fi
+
+# Load connection settings (everything except the BACKUPS_* lines).
+set -a
+source <(grep -v '^BACKUPS_' "$ENV_FILE")
+set +a
+
+: "${PBS_USER:?PBS_USER is not set in $ENV_FILE}"
+: "${PBS_HOST:?PBS_HOST is not set in $ENV_FILE}"
+: "${PBS_DATASTORE:?PBS_DATASTORE is not set in $ENV_FILE}"
+
+# API token: user@realm!tokenid@host:datastore, with the token secret in PBS_PASSWORD.
+API_KEY="${PBS_API_KEY:+!$PBS_API_KEY}"
+export PBS_REPOSITORY="${PBS_USER}@pbs${API_KEY}@${PBS_HOST}:${PBS_DATASTORE}"
+export PBS_PASSWORD="${PBS_PASSWORD:-}"
+
+BASE_NS="${NAMESPACE:-linux}"
+
+# Map of "namespace|backup-id" -> source path.
+declare -A BACKUPS=() BACKUP_NS=() BACKUP_ID=()
+
+add_backup() {
+    local key="$1|$2"
+    BACKUPS["$key"]="$3"
+    BACKUP_NS["$key"]="$1"
+    BACKUP_ID["$key"]="$2"
+}
+
+# Parse the BACKUPS_* lines without splitting values that contain "=".
+while IFS= read -r line || [[ -n "$line" ]]; do
+    [[ "$line" =~ ^BACKUPS_ ]] || continue
+    key="${line%%=*}"
+    value="${line#*=}"
+    # Remove surrounding double quotes.
+    value="${value%\"}"
+    value="${value#\"}"
+
+    if [[ "$key" == *_\* ]]; then
+        # Wildcard rule: count the "_*" levels and walk that many folders deep.
+        prefix="${key#BACKUPS_}"
+        prefix="${prefix%%_\**}"
+        prefix="${prefix,,}"
+        stars="${key//[^\*]/}"
+        depth=${#stars}
+        value="${value%/}"
+
+        if [[ ! -d "$value" ]]; then
+            echo "WARNING: Source folder does not exist, skipping: $value"
+            continue
+        fi
+
+        while IFS= read -r -d '' dir; do
+            rel="${dir#"$value"/}"
+            IFS=/ read -r -a parts <<< "$rel"
+            ns="$BASE_NS/$prefix"
+            for ((i = 0; i < ${#parts[@]} - 1; i++)); do
+                ns+="/${parts[i],,}"
+            done
+            id="$prefix"
+            for part in "${parts[@]}"; do
+                id+="-${part,,}"
+            done
+            add_backup "$ns" "$id" "$dir"
+        done < <(find "$value" -mindepth "$depth" -maxdepth "$depth" -type d -print0)
+        continue
+    fi
+
+    # Plain rule: one backup named after the lowercased suffix.
+    name="${key#BACKUPS_}"
+    add_backup "$BASE_NS" "${name,,}" "$value"
+done < <(grep -E '^BACKUPS_' "$ENV_FILE")
+
+if [[ ${#BACKUPS[@]} -eq 0 ]]; then
+    echo "No BACKUPS_* entries found in $ENV_FILE. Nothing to do."
+    exit 0
+fi
+
+# Which backups to run: "all" (missing ones first) or "missing" (only those
+# that have no snapshot on the PBS yet).
+BACKUP_MODE="${BACKUP_MODE:-all}"
+case "$BACKUP_MODE" in
+    all|missing) ;;
+    *)
+        echo "ERROR: BACKUP_MODE must be 'all' or 'missing' (got '$BACKUP_MODE')" >&2
+        exit 2
+        ;;
+esac
+
+# Return success if the PBS already holds at least one snapshot for the group.
+# A failed lookup is treated as "missing" so the backup is attempted instead of
+# being silently skipped (for example when the namespace does not exist yet).
+backup_exists() {
+    local ns="$1" id="$2" json
+    if ! json="$(proxmox-backup-client snapshot list "host/$id" \
+        --repository "$PBS_REPOSITORY" \
+        --ns "$ns" \
+        --output-format json 2>/dev/null)"; then
+        return 1
+    fi
+    [[ "$json" == *'"backup-id"'* ]]
+}
+
+# Create a namespace and any missing parents. Existing namespaces are ignored.
+ensure_namespace() {
+    local ns="$1" path="" name
+    local parts
+    IFS=/ read -r -a parts <<< "$ns"
+    for name in "${parts[@]}"; do
+        path="${path:+$path/}$name"
+        proxmox-backup-client namespace create "$path" --repository "$PBS_REPOSITORY" >/dev/null 2>&1 || true
+    done
+}
+
+# Split the backups into those the PBS already has and those it does not, so
+# missing ones can run first (or exclusively).
+missing_keys=() present_keys=()
+for key in "${!BACKUPS[@]}"; do
+    if [[ -e "${BACKUPS[$key]}" ]] &&
+        ! backup_exists "${BACKUP_NS[$key]}" "${BACKUP_ID[$key]}"; then
+        missing_keys+=("$key")
+    else
+        present_keys+=("$key")
+    fi
+done
+
+if [[ "$BACKUP_MODE" == "missing" ]]; then
+    if (( ${#missing_keys[@]} == 0 )); then
+        echo "No missing backups; nothing to do."
+        exit 0
+    fi
+    run_keys=("${missing_keys[@]}")
+else
+    run_keys=("${missing_keys[@]}" "${present_keys[@]}")
+fi
+
+failed=0
+for key in "${run_keys[@]}"; do
+    src="${BACKUPS[$key]}"
+    backup_id="${BACKUP_ID[$key]}"
+    ns="${BACKUP_NS[$key]}"
+
+    if [[ ! -e "$src" ]]; then
+        echo "WARNING: Source does not exist, skipping: $src"
+        failed=1
+        continue
+    fi
+
+    ensure_namespace "$ns"
+    echo "Backing up: $ns/$backup_id"
+    echo "Source: $src"
+    # --all-file-systems true also includes mounted datasets under the source path.
+    if ! proxmox-backup-client backup \
+        "${backup_id}.pxar:${src}" \
+        --repository "$PBS_REPOSITORY" \
+        --ns "$ns" \
+        --backup-type host \
+        --backup-id "$backup_id" \
+        --all-file-systems true; then
+        echo "ERROR: Backup failed: $ns/$backup_id"
+        failed=1
+    fi
+done
+
+exit "$failed"
