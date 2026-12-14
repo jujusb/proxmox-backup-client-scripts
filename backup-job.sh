@@ -3,6 +3,7 @@
 #   run          Back up everything, starting with the backups that do not
 #                exist on the PBS yet (use --foreground to stay attached)
 #   run-missing  Back up only the entries that have no snapshot on the PBS yet
+#                or whose newest snapshot is older than BACKUP_MAX_AGE_HOURS
 #                Use --dry-run with either command to only print what would run
 #   status       Show whether a backup is running and the result of the last one
 #   logs         Show the last lines of the latest log (add -f to follow)

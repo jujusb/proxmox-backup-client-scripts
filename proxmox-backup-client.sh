@@ -46,6 +46,14 @@ export PBS_PASSWORD="${PBS_PASSWORD:-}"
 
 BASE_NS="${NAMESPACE:-linux}"
 
+# Treat a backup as missing when its newest snapshot is older than this many
+# hours. 0 disables the age check and only requires a snapshot to exist.
+BACKUP_MAX_AGE_HOURS="${BACKUP_MAX_AGE_HOURS:-0}"
+if [[ ! "$BACKUP_MAX_AGE_HOURS" =~ ^[0-9]+$ ]]; then
+    echo "ERROR: BACKUP_MAX_AGE_HOURS must be a non-negative integer (got '$BACKUP_MAX_AGE_HOURS')" >&2
+    exit 2
+fi
+
 # Map of "namespace|backup-id" -> source path. BACKUP_FILE marks entries whose
 # source is a regular file that must be staged in a temporary directory.
 declare -A BACKUPS=() BACKUP_NS=() BACKUP_ID=() BACKUP_FILE=()
@@ -116,7 +124,7 @@ if [[ ${#BACKUPS[@]} -eq 0 ]]; then
 fi
 
 # Which backups to run: "all" (missing ones first) or "missing" (only those
-# that have no snapshot on the PBS yet).
+# that have no snapshot on the PBS yet, or none within BACKUP_MAX_AGE_HOURS).
 BACKUP_MODE="${BACKUP_MODE:-all}"
 case "$BACKUP_MODE" in
     all|missing) ;;
@@ -146,18 +154,31 @@ case "$DRY_RUN" in
         ;;
 esac
 
-# Return success if the PBS already holds at least one snapshot for the group.
-# A failed lookup is treated as "missing" so the backup is attempted instead of
-# being silently skipped (for example when the namespace does not exist yet).
+# Return success if the PBS holds a snapshot for the group that is recent
+# enough. With BACKUP_MAX_AGE_HOURS unset (0), any snapshot counts. A failed
+# lookup or an unusable timestamp is treated as "missing" so the backup is
+# attempted instead of being silently skipped (for example when the namespace
+# does not exist yet).
 backup_exists() {
-    local ns="$1" id="$2" json
+    local ns="$1" id="$2" json latest now
     if ! json="$(proxmox-backup-client snapshot list "host/$id" \
         --repository "$PBS_REPOSITORY" \
         --ns "$ns" \
         --output-format json 2>/dev/null)"; then
         return 1
     fi
-    [[ "$json" == *'"backup-id"'* ]]
+    [[ "$json" == *'"backup-id"'* ]] || return 1
+
+    (( BACKUP_MAX_AGE_HOURS > 0 )) || return 0
+
+    latest="$(printf '%s\n' "$json" |
+        grep -oE '"backup-time"[[:space:]]*:[[:space:]]*[0-9]+' |
+        grep -oE '[0-9]+$' |
+        sort -n | tail -n1)" || true
+    [[ -n "$latest" ]] || return 1
+
+    printf -v now '%(%s)T' -1
+    (( now - latest < BACKUP_MAX_AGE_HOURS * 3600 ))
 }
 
 # Create a namespace and any missing parents. Existing namespaces are ignored.
@@ -217,7 +238,8 @@ stage_file() {
     STAGED_DIR="$dir"
 }
 
-# Split the backups into those the PBS already has and those it does not, so
+# Split the backups into those the PBS already has a recent snapshot for and
+# those it does not (or whose snapshot is older than BACKUP_MAX_AGE_HOURS), so
 # missing ones can run first (or exclusively).
 missing_keys=() present_keys=()
 for key in "${!BACKUPS[@]}"; do

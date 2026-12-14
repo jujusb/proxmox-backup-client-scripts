@@ -51,6 +51,7 @@ Connection settings:
 | `PBS_PASSWORD` | API token secret |
 | `PBS_FINGERPRINT` | PBS TLS certificate fingerprint (self-signed setup) |
 | `NAMESPACE` | Base namespace for the backups |
+| `BACKUP_MAX_AGE_HOURS` | Treat a backup as missing when its newest snapshot is older than this many hours (`0` = only require a snapshot to exist) |
 
 The API token needs these privileges on the target datastore:
 
@@ -86,9 +87,9 @@ PBS IDs (letters, digits, `.`, `_`, `-`).
 
 ```bash
 ./run.sh                        # build (if needed) and run all backups in the foreground
-./run.sh run-missing            # build (if needed) and back up only missing entries
+./run.sh run-missing            # build (if needed) and back up only missing/stale entries
 ./run.sh run --dry-run          # list what would run without uploading anything
-./run.sh run-missing --dry-run  # list only missing backups without uploading
+./run.sh run-missing --dry-run  # list only missing/stale backups without uploading
 ./run.sh status                 # running state + result of the last run
 ./run.sh logs                   # last lines of the latest log
 ./run.sh logs -f                # follow the latest log
@@ -96,6 +97,26 @@ PBS IDs (letters, digits, `.`, `_`, `-`).
 ```
 
 Logs are written to `./logs` on the host (kept inside the container as `/logs`).
+
+### Running directly (without Docker)
+
+If `proxmox-backup-client` is installed natively on the host, `backup-job.sh`
+can be used on its own without building or running the container:
+
+```bash
+./backup-job.sh run                  # run all backups in the background, then follow the log
+./backup-job.sh run --foreground     # run all backups attached to the terminal
+./backup-job.sh run-missing          # back up only missing/stale entries
+./backup-job.sh run --dry-run        # list what would run without uploading anything
+./backup-job.sh status               # running state + result of the last run
+./backup-job.sh logs                 # last lines of the latest log
+./backup-job.sh logs -f              # follow the latest log
+./backup-job.sh list                 # list all log files
+```
+
+It reads the same `.env` via `proxmox-backup-client.sh` and writes to `./logs`.
+Useful overrides: `JOB_SCRIPT` (default `./proxmox-backup-client.sh`),
+`LOG_DIR` (default `./logs`) and `KEEP_LOGS` (default `30`).
 
 ## Tests
 

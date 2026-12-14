@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Stand-in for the real proxmox-backup-client used by tests/run-tests.sh.
 #   MOCK_EXISTING    space separated backup ids that "exist" on the PBS
+#   MOCK_STALE_IDS   subset of MOCK_EXISTING reported with an old backup-time
 #   MOCK_FAIL_LOOKUPS  set to 1 to make snapshot lookups fail
 #   MOCK_FAIL_IDS    space separated backup ids whose backup should fail
 #   MOCK_LOG         file that records every attempted backup as "<ns>/<id>"
@@ -28,9 +29,15 @@ case "$cmd" in
         fi
 
         id="${group#*/}"
+        printf -v now '%(%s)T' -1
         for existing in ${MOCK_EXISTING:-}; do
             if [[ "$existing" == "$id" ]]; then
-                printf '[{"backup-type":"host","backup-id":"%s","backup-time":1}]\n' "$id"
+                backup_time=$now
+                if [[ " ${MOCK_STALE_IDS:-} " == *" $id "* ]]; then
+                    backup_time=$((now - 172800))
+                fi
+                printf '[{"backup-type":"host","backup-id":"%s","backup-time":%s}]\n' \
+                    "$id" "$backup_time"
                 exit 0
             fi
         done

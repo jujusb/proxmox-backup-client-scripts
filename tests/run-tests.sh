@@ -341,6 +341,74 @@ test_lookup_failure_is_treated_as_missing() {
         "lookup failures should fall back to attempting every backup"
 }
 
+test_stale_backup_is_treated_as_missing() {
+    setup_tmp
+    standard_sources
+    export MOCK_STALE_IDS="beta"
+    export BACKUP_MAX_AGE_HOURS=24
+
+    run_client missing
+
+    assert_eq 0 "$(<"$T/status")" "missing mode should succeed"
+    assert_eq 3 "$(line_count)" "stale backups should be attempted again"
+    assert_eq "alpha beta gamma-two" \
+        "$(backup_ids | join_sorted)" \
+        "stale backups should be treated as missing"
+}
+
+test_fresh_backup_is_skipped_when_max_age_set() {
+    setup_tmp
+    standard_sources
+    export BACKUP_MAX_AGE_HOURS=24
+
+    run_client missing
+
+    assert_eq 0 "$(<"$T/status")" "missing mode should succeed"
+    assert_eq 2 "$(line_count)" "fresh backups should be skipped"
+    assert_eq "alpha gamma-two" \
+        "$(backup_ids | join_sorted)" \
+        "fresh backups should not be backed up again"
+}
+
+test_stale_backup_ignored_when_max_age_disabled() {
+    setup_tmp
+    standard_sources
+    export MOCK_STALE_IDS="beta"
+    unset BACKUP_MAX_AGE_HOURS
+
+    run_client missing
+
+    assert_eq 0 "$(<"$T/status")" "missing mode should succeed"
+    assert_eq 2 "$(line_count)" \
+        "without an age check, existing snapshots should still be skipped"
+    assert_eq "alpha gamma-two" "$(backup_ids | join_sorted)"
+}
+
+test_all_mode_runs_stale_before_present() {
+    setup_tmp
+    standard_sources
+    export MOCK_STALE_IDS="beta"
+    export BACKUP_MAX_AGE_HOURS=24
+
+    run_client all
+
+    assert_eq 0 "$(<"$T/status")" "all mode should succeed"
+    assert_eq 4 "$(line_count)" "all mode should attempt every backup"
+    assert_missing_before_present "alpha beta gamma-two" "gamma-one"
+}
+
+test_invalid_max_age_is_rejected() {
+    setup_tmp
+    standard_sources
+    export BACKUP_MAX_AGE_HOURS="abc"
+
+    run_client all
+
+    assert_eq 2 "$(<"$T/status")" "an invalid age should exit 2"
+    assert_contains "$(<"$T/out.txt")" \
+        "BACKUP_MAX_AGE_HOURS must be a non-negative integer"
+}
+
 test_invalid_backup_mode_is_rejected() {
     setup_tmp
     standard_sources
@@ -577,6 +645,11 @@ run_case "client: file temp dir removed after failure" test_file_temp_dir_remove
 run_case "client: file copy fallback when hardlink fails" test_file_copy_fallback_when_hardlink_fails
 run_case "client: missing mode with nothing missing is a noop" test_missing_mode_with_nothing_missing_is_a_noop
 run_case "client: lookup failure is treated as missing" test_lookup_failure_is_treated_as_missing
+run_case "client: stale backup is treated as missing" test_stale_backup_is_treated_as_missing
+run_case "client: fresh backup is skipped when max age set" test_fresh_backup_is_skipped_when_max_age_set
+run_case "client: stale backup ignored when max age disabled" test_stale_backup_ignored_when_max_age_disabled
+run_case "client: all mode runs stale before present" test_all_mode_runs_stale_before_present
+run_case "client: invalid max age is rejected" test_invalid_max_age_is_rejected
 run_case "client: invalid BACKUP_MODE is rejected" test_invalid_backup_mode_is_rejected
 run_case "client: missing source warns and fails all mode" test_missing_source_warns_and_fails_all_mode
 run_case "client: no BACKUPS_* entries is a noop" test_no_backup_entries_is_a_noop

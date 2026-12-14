@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Build and run the containerised Proxmox Backup Client.
 #   ./run.sh              build (if needed) and run all backups in the foreground
-#   ./run.sh run-missing  build (if needed) and back up only missing entries
+#   ./run.sh run-missing  build (if needed) and back up only missing/stale entries
 #   ./run.sh build        build the image only
 #   ./run.sh status       show last run status
 #   ./run.sh logs [N|-f]  show latest log (optionally follow)
