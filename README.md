@@ -84,6 +84,20 @@ Backup entries (all paths must live under the mounted backup root):
 
 Logs are written to `./logs` on the host (kept inside the container as `/logs`).
 
+To run only the backups that do not exist on the PBS yet:
+
+```bash
+./backup-job.sh run-missing --foreground
+```
+
+## Tests
+
+The test suite is dependency-free and uses a mock PBS client:
+
+```bash
+./tests/run-tests.sh
+```
+
 To use Compose directly, always pass the compose env file:
 
 ```bash

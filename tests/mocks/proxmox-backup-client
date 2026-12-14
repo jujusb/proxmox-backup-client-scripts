@@ -1,0 +1,69 @@
+#!/usr/bin/env bash
+# Stand-in for the real proxmox-backup-client used by tests/run-tests.sh.
+#   MOCK_EXISTING    space separated backup ids that "exist" on the PBS
+#   MOCK_FAIL_LOOKUPS  set to 1 to make snapshot lookups fail
+#   MOCK_FAIL_IDS    space separated backup ids whose backup should fail
+#   MOCK_LOG         file that records every attempted backup as "<ns>/<id>"
+set -Eeuo pipefail
+
+log() {
+    printf '%s\n' "$*" >>"${MOCK_LOG:-/dev/null}"
+}
+
+cmd="${1:-}"
+shift || true
+
+case "$cmd" in
+    snapshot)
+        sub="${1:-}"
+        shift || true
+        [[ "$sub" == "list" ]] || { echo "mock: unsupported snapshot command: $sub" >&2; exit 1; }
+
+        group="${1:-}"
+        shift || true
+        if [[ "${MOCK_FAIL_LOOKUPS:-0}" == "1" ]]; then
+            echo "mock: cannot reach PBS" >&2
+            exit 1
+        fi
+
+        id="${group#*/}"
+        for existing in ${MOCK_EXISTING:-}; do
+            if [[ "$existing" == "$id" ]]; then
+                printf '[{"backup-type":"host","backup-id":"%s","backup-time":1}]\n' "$id"
+                exit 0
+            fi
+        done
+        printf '[]\n'
+        ;;
+    namespace)
+        # namespace create ... always succeeds
+        exit 0
+        ;;
+    backup)
+        ns="" id=""
+        while [[ $# -gt 0 ]]; do
+            case "$1" in
+                --ns)
+                    ns="${2:-}"
+                    shift 2
+                    ;;
+                --backup-id)
+                    id="${2:-}"
+                    shift 2
+                    ;;
+                *)
+                    shift
+                    ;;
+            esac
+        done
+        log "$ns/$id"
+        if [[ " ${MOCK_FAIL_IDS:-} " == *" $id "* ]]; then
+            echo "mock: backup failed for $id" >&2
+            exit 1
+        fi
+        ;;
+    *)
+        echo "mock: unsupported command: $cmd" >&2
+        exit 1
+        ;;
+esac
