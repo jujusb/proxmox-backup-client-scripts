@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Build and run the containerised Proxmox Backup Client.
-#   ./run.sh              build (if needed) and run a backup in the foreground
+#   ./run.sh              build (if needed) and run all backups in the foreground
+#   ./run.sh run-missing  build (if needed) and back up only missing entries
 #   ./run.sh build        build the image only
 #   ./run.sh status       show last run status
 #   ./run.sh logs [N|-f]  show latest log (optionally follow)
@@ -32,11 +33,12 @@ case "${1:-run}" in
         ensure_binfmt
         dc build "$@"
         ;;
-    run)
-        shift
+    run|run-missing)
+        job_command="${1:-run}"
+        shift || true
         ensure_binfmt
         dc build
-        dc run --rm backup run --foreground "$@"
+        dc run --rm backup "$job_command" --foreground "$@"
         ;;
     status)
         ensure_binfmt
@@ -48,7 +50,7 @@ case "${1:-run}" in
         dc run --rm backup logs "$@"
         ;;
     *)
-        echo "Usage: $0 {run|build|status|logs [N|-f]}" >&2
+        echo "Usage: $0 {run|run-missing|build|status|logs [N|-f]}" >&2
         exit 1
         ;;
 esac

@@ -1,0 +1,7 @@
+#!/usr/bin/env bash
+# Stand-in for the docker CLI used by tests/run-tests.sh.
+# Records every invocation in MOCK_DOCKER_LOG and always succeeds.
+set -Eeuo pipefail
+
+printf '%s\n' "$*" >>"${MOCK_DOCKER_LOG:-/dev/null}"
+exit 0

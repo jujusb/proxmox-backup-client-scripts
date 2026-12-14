@@ -68,27 +68,34 @@ Backup entries (all paths must live under the mounted backup root):
 
 | Pattern | Effect |
 | --- | --- |
-| `BACKUPS_<NAME>=<path>` | One backup-id `<name>` in the base namespace |
-| `BACKUPS_<NAME>_*=<path>` | One backup per immediate subfolder |
-| `BACKUPS_<NAME>_*_*=<path>` | One backup per sub-subfolder |
+| `BACKUPS_<NAME>=<path>` | One backup-id `<name>` in the base namespace (directories or files) |
+| `BACKUPS_<NAME>_*=<path>` | One backup per immediate subfolder or file |
+| `BACKUPS_<NAME>_*_*=<path>` | One backup per sub-subfolder or file |
+
+Regular files matched by a wildcard pattern, or given as a plain path, are
+backed up individually. Because `proxmox-backup-client` stores `.pxar` archives
+from directories, each file is first staged in a temporary directory: a hardlink
+is used when possible, with a full copy as fallback. Set `TMPDIR` to choose where
+staging happens. The temporary directory is removed after the backup, including
+when the backup fails. File entries follow the same id/namespace scheme as
+folders (for example, `library/cover.jpg` with `BACKUPS_IMMICH_*` becomes
+`immich-cover.jpg` in namespace `<NAMESPACE>/immich`). Names must still be valid
+PBS IDs (letters, digits, `.`, `_`, `-`).
 
 ## Usage
 
 ```bash
-./run.sh              # build (if needed) and run a backup in the foreground
-./run.sh status       # running state + result of the last run
-./run.sh logs         # last lines of the latest log
-./run.sh logs -f      # follow the latest log
-./run.sh build        # build/rebuild the image only
+./run.sh                        # build (if needed) and run all backups in the foreground
+./run.sh run-missing            # build (if needed) and back up only missing entries
+./run.sh run --dry-run          # list what would run without uploading anything
+./run.sh run-missing --dry-run  # list only missing backups without uploading
+./run.sh status                 # running state + result of the last run
+./run.sh logs                   # last lines of the latest log
+./run.sh logs -f                # follow the latest log
+./run.sh build                  # build/rebuild the image only
 ```
 
 Logs are written to `./logs` on the host (kept inside the container as `/logs`).
-
-To run only the backups that do not exist on the PBS yet:
-
-```bash
-./backup-job.sh run-missing --foreground
-```
 
 ## Tests
 

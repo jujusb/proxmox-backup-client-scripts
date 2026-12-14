@@ -1,14 +1,18 @@
 #!/usr/bin/env bash
-# Backs up the folders listed in .env (BACKUPS_<NAME>=<path>) to a Proxmox Backup
-# Server using the native proxmox-backup-client found on PATH.
+# Backs up the folders and files listed in .env (BACKUPS_<NAME>=<path>) to a
+# Proxmox Backup Server using the native proxmox-backup-client found on PATH.
 # Install the client first with: sudo ./install-pbs-client-linux.sh
 #
 # Backup layout (see the BACKUPS_* rules below):
 #   BACKUPS_<NAME>=<path>          one backup "<name>" in the base namespace
-#   BACKUPS_<NAME>_*=<path>        one backup per immediate subfolder "<sub>",
+#   BACKUPS_<NAME>_*=<path>        one backup per immediate subfolder/file "<sub>",
 #                                  in namespace "<base>/<name>"
-#   BACKUPS_<NAME>_*_*=<path>      one backup per sub-subfolder "<subsub>", in
+#   BACKUPS_<NAME>_*_*=<path>      one backup per sub-subfolder/file "<subsub>", in
 #                                  namespace "<base>/<name>/<sub>"
+#
+# A plain entry or wildcard match that is a regular file is backed up on its own
+# by staging it in a temporary directory first (hardlink, or copy as fallback),
+# so proxmox-backup-client can store it as a pxar archive.
 set -Eeuo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -42,14 +46,16 @@ export PBS_PASSWORD="${PBS_PASSWORD:-}"
 
 BASE_NS="${NAMESPACE:-linux}"
 
-# Map of "namespace|backup-id" -> source path.
-declare -A BACKUPS=() BACKUP_NS=() BACKUP_ID=()
+# Map of "namespace|backup-id" -> source path. BACKUP_FILE marks entries whose
+# source is a regular file that must be staged in a temporary directory.
+declare -A BACKUPS=() BACKUP_NS=() BACKUP_ID=() BACKUP_FILE=()
 
 add_backup() {
     local key="$1|$2"
     BACKUPS["$key"]="$3"
     BACKUP_NS["$key"]="$1"
     BACKUP_ID["$key"]="$2"
+    BACKUP_FILE["$key"]=0
 }
 
 # Parse the BACKUPS_* lines without splitting values that contain "=".
@@ -75,8 +81,8 @@ while IFS= read -r line || [[ -n "$line" ]]; do
             continue
         fi
 
-        while IFS= read -r -d '' dir; do
-            rel="${dir#"$value"/}"
+        while IFS= read -r -d '' entry; do
+            rel="${entry#"$value"/}"
             IFS=/ read -r -a parts <<< "$rel"
             ns="$BASE_NS/$prefix"
             for ((i = 0; i < ${#parts[@]} - 1; i++)); do
@@ -86,14 +92,22 @@ while IFS= read -r line || [[ -n "$line" ]]; do
             for part in "${parts[@]}"; do
                 id+="-${part,,}"
             done
-            add_backup "$ns" "$id" "$dir"
-        done < <(find "$value" -mindepth "$depth" -maxdepth "$depth" -type d -print0)
+            add_backup "$ns" "$id" "$entry"
+            if [[ -f "$entry" ]]; then
+                BACKUP_FILE["$ns|$id"]=1
+            fi
+        done < <(find "$value" -mindepth "$depth" -maxdepth "$depth" \
+            \( -type d -o -type f \) -print0)
         continue
     fi
 
     # Plain rule: one backup named after the lowercased suffix.
     name="${key#BACKUPS_}"
-    add_backup "$BASE_NS" "${name,,}" "$value"
+    id="${name,,}"
+    add_backup "$BASE_NS" "$id" "$value"
+    if [[ -f "$value" && ! -L "$value" ]]; then
+        BACKUP_FILE["$BASE_NS|$id"]=1
+    fi
 done < <(grep -E '^BACKUPS_' "$ENV_FILE")
 
 if [[ ${#BACKUPS[@]} -eq 0 ]]; then
@@ -108,6 +122,26 @@ case "$BACKUP_MODE" in
     all|missing) ;;
     *)
         echo "ERROR: BACKUP_MODE must be 'all' or 'missing' (got '$BACKUP_MODE')" >&2
+        exit 2
+        ;;
+esac
+
+# Dry run only prints which backups would run; nothing is uploaded and no
+# namespaces are created.
+DRY_RUN="${DRY_RUN:-0}"
+for arg in "$@"; do
+    case "$arg" in
+        --dry-run) DRY_RUN=1 ;;
+        *)
+            echo "ERROR: unknown argument: $arg" >&2
+            exit 2
+            ;;
+    esac
+done
+case "$DRY_RUN" in
+    0|1) ;;
+    *)
+        echo "ERROR: DRY_RUN must be 0 or 1 (got '$DRY_RUN')" >&2
         exit 2
         ;;
 esac
@@ -137,6 +171,52 @@ ensure_namespace() {
     done
 }
 
+# Temporary directories created for single-file backups. Each is removed after
+# its backup; the traps are a safety net for interruptions.
+TEMP_DIRS=()
+STAGED_DIR=""
+
+cleanup_temp_dirs() {
+    local dir
+    for dir in "${TEMP_DIRS[@]}"; do
+        [[ -n "$dir" ]] && rm -rf -- "$dir"
+    done
+}
+
+on_exit() {
+    local status=$?
+    trap - EXIT INT TERM
+    cleanup_temp_dirs
+    exit "$status"
+}
+
+on_signal() {
+    trap - EXIT INT TERM
+    cleanup_temp_dirs
+    exit "$1"
+}
+
+trap on_exit EXIT
+trap 'on_signal 130' INT
+trap 'on_signal 143' TERM
+
+# Stage a regular file in a temporary directory so it can be stored as a pxar
+# archive. A hardlink avoids copying when the temporary directory is on the same
+# filesystem; otherwise fall back to a full copy.
+stage_file() {
+    local src="$1" dir
+    STAGED_DIR=""
+    dir="$(mktemp -d "${TMPDIR:-/tmp}/pbs-file.XXXXXX")" || return 1
+    TEMP_DIRS+=("$dir")
+    if ! ln -- "$src" "$dir/" 2>/dev/null; then
+        if ! cp -a -- "$src" "$dir/"; then
+            rm -rf -- "$dir"
+            return 1
+        fi
+    fi
+    STAGED_DIR="$dir"
+}
+
 # Split the backups into those the PBS already has and those it does not, so
 # missing ones can run first (or exclusively).
 missing_keys=() present_keys=()
@@ -160,10 +240,12 @@ else
 fi
 
 failed=0
+planned=0
 for key in "${run_keys[@]}"; do
     src="${BACKUPS[$key]}"
     backup_id="${BACKUP_ID[$key]}"
     ns="${BACKUP_NS[$key]}"
+    is_file="${BACKUP_FILE[$key]:-0}"
 
     if [[ ! -e "$src" ]]; then
         echo "WARNING: Source does not exist, skipping: $src"
@@ -171,12 +253,38 @@ for key in "${run_keys[@]}"; do
         continue
     fi
 
+    if [[ "$DRY_RUN" == "1" ]]; then
+        if (( is_file )); then
+            echo "[DRY RUN] Would back up file: $ns/$backup_id"
+        else
+            echo "[DRY RUN] Would back up: $ns/$backup_id"
+        fi
+        echo "[DRY RUN] Source: $src"
+        planned=$((planned + 1))
+        continue
+    fi
+
     ensure_namespace "$ns"
-    echo "Backing up: $ns/$backup_id"
-    echo "Source: $src"
+
+    backup_src="$src"
+    if (( is_file )); then
+        echo "Backing up file: $ns/$backup_id"
+        echo "Source: $src"
+        if ! stage_file "$src"; then
+            echo "ERROR: Could not stage file for backup: $src"
+            failed=1
+            continue
+        fi
+        backup_src="$STAGED_DIR"
+        echo "Staged in temporary directory: $backup_src"
+    else
+        echo "Backing up: $ns/$backup_id"
+        echo "Source: $src"
+    fi
+
     # --all-file-systems true also includes mounted datasets under the source path.
     if ! proxmox-backup-client backup \
-        "${backup_id}.pxar:${src}" \
+        "${backup_id}.pxar:${backup_src}" \
         --repository "$PBS_REPOSITORY" \
         --ns "$ns" \
         --backup-type host \
@@ -185,6 +293,14 @@ for key in "${run_keys[@]}"; do
         echo "ERROR: Backup failed: $ns/$backup_id"
         failed=1
     fi
+
+    if (( is_file )); then
+        rm -rf -- "$backup_src"
+    fi
 done
+
+if [[ "$DRY_RUN" == "1" ]]; then
+    echo "Dry run: $planned backup(s) would run; nothing was uploaded."
+fi
 
 exit "$failed"

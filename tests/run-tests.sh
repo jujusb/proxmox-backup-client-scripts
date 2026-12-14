@@ -26,6 +26,10 @@ assert_contains() {
     [[ "$1" == *"$2"* ]] || fail "${3:-expected output to contain [$2]} (got [$1])"
 }
 
+assert_not_contains() {
+    [[ "$1" != *"$2"* ]] || fail "${3:-expected output not to contain [$2]}"
+}
+
 setup_tmp() {
     T="$(mktemp -d)"
     trap 'rm -rf "$T"' EXIT
@@ -56,8 +60,9 @@ standard_sources() {
 
 run_client() {
     local mode="$1" status=0
+    shift || true
     BACKUP_MODE="$mode" PATH="$MOCK_DIR:$PATH" ENV_FILE="$T/env" \
-        bash "$CLIENT" >"$T/out.txt" 2>&1 || status=$?
+        bash "$CLIENT" "$@" >"$T/out.txt" 2>&1 || status=$?
     printf '%s\n' "$status" >"$T/status"
 }
 
@@ -65,6 +70,13 @@ run_job() {
     local status=0
     JOB_SCRIPT="${JOB_SCRIPT:-$T/job.sh}" LOG_DIR="$T/logs" \
         bash "$JOB" "$@" >"$T/out.txt" 2>&1 || status=$?
+    printf '%s\n' "$status" >"$T/status"
+}
+
+run_docker_wrapper() {
+    local status=0
+    MOCK_DOCKER_LOG="$T/docker.log" PATH="$MOCK_DIR:$PATH" \
+        bash "$REPO_DIR/run.sh" "$@" >"$T/out.txt" 2>&1 || status=$?
     printf '%s\n' "$status" >"$T/status"
 }
 
@@ -76,6 +88,17 @@ backup_lines() {
 
 backup_ids() {
     backup_lines | sed 's#.*/##'
+}
+
+source_records() {
+    if [[ -f "$MOCK_SOURCE_LOG" ]]; then
+        cat "$MOCK_SOURCE_LOG"
+    fi
+}
+
+assert_staging_empty() {
+    assert_eq "" "$(find "${TMPDIR:-/tmp}" -mindepth 1 -maxdepth 1 -print -quit)" \
+        "temporary staging directories should be removed"
 }
 
 line_count() {
@@ -132,6 +155,162 @@ test_missing_mode_runs_only_missing() {
     assert_eq "alpha gamma-two" \
         "$(backup_ids | join_sorted)" \
         "missing mode should skip backups that already exist"
+}
+
+test_dry_run_lists_all_without_uploading() {
+    setup_tmp
+    standard_sources
+    export MOCK_NAMESPACE_LOG="$T/namespaces.log"
+
+    run_client all --dry-run
+
+    assert_eq 0 "$(<"$T/status")" "dry run should succeed"
+    assert_eq 0 "$(line_count)" "dry run must not upload anything"
+    assert_contains "$(<"$T/out.txt")" "[DRY RUN] Would back up: ns/alpha"
+    assert_contains "$(<"$T/out.txt")" "[DRY RUN] Would back up: ns/gamma/gamma-two"
+    assert_contains "$(<"$T/out.txt")" "Dry run: 4 backup(s) would run; nothing was uploaded."
+    [[ ! -s "$T/namespaces.log" ]] || fail "dry run must not create namespaces"
+}
+
+test_dry_run_missing_mode_lists_only_missing() {
+    setup_tmp
+    standard_sources
+    export MOCK_NAMESPACE_LOG="$T/namespaces.log"
+
+    run_client missing --dry-run
+
+    assert_eq 0 "$(<"$T/status")" "dry run should succeed"
+    assert_eq 0 "$(line_count)" "dry run must not upload anything"
+    assert_contains "$(<"$T/out.txt")" "[DRY RUN] Would back up: ns/alpha"
+    assert_contains "$(<"$T/out.txt")" "[DRY RUN] Would back up: ns/gamma/gamma-two"
+    assert_contains "$(<"$T/out.txt")" "Dry run: 2 backup(s) would run; nothing was uploaded."
+    assert_not_contains "$(<"$T/out.txt")" "ns/beta" "dry run should skip present backups"
+}
+
+test_wildcard_backs_up_files_via_temp_dir() {
+    setup_tmp
+    mkdir -p "$T/src/gamma/subdir" "$T/staging"
+    printf 'cover\n' >"$T/src/gamma/cover.jpg"
+    write_env "$T/env" "BACKUPS_GAMMA_*=$T/src/gamma"
+    export MOCK_LOG="$T/backups.log"
+    export MOCK_SOURCE_LOG="$T/sources.log"
+    export MOCK_EXISTING=""
+    export TMPDIR="$T/staging"
+
+    run_client all
+
+    assert_eq 0 "$(<"$T/status")" "wildcard file backup should succeed"
+    assert_eq 2 "$(line_count)" "both the folder and the file should be backed up"
+    assert_eq "gamma-cover.jpg gamma-subdir" \
+        "$(backup_ids | join_sorted)" \
+        "file and folder should keep the existing id scheme"
+    assert_contains "$(source_records)" "ns/gamma/gamma-cover.jpg|dir|$T/staging/pbs-file."
+    assert_contains "$(source_records)" "|cover.jpg " \
+        "the staged directory should contain the file"
+    assert_contains "$(source_records)" "ns/gamma/gamma-subdir|dir|$T/src/gamma/subdir|" \
+        "folders should still be backed up directly"
+    assert_staging_empty
+}
+
+test_plain_file_entry_is_staged() {
+    setup_tmp
+    mkdir -p "$T/src" "$T/staging"
+    printf 'notes\n' >"$T/src/notes.txt"
+    write_env "$T/env" "BACKUPS_NOTES=$T/src/notes.txt"
+    export MOCK_LOG="$T/backups.log"
+    export MOCK_SOURCE_LOG="$T/sources.log"
+    export MOCK_EXISTING=""
+    export TMPDIR="$T/staging"
+
+    run_client all
+
+    assert_eq 0 "$(<"$T/status")" "plain file backup should succeed"
+    assert_eq 1 "$(line_count)" "the file should be backed up"
+    assert_eq "notes" "$(backup_ids)" "plain file should use the entry name as id"
+    assert_contains "$(source_records)" "ns/notes|dir|$T/staging/pbs-file."
+    assert_contains "$(source_records)" "|notes.txt " \
+        "the staged directory should contain the file"
+    assert_staging_empty
+}
+
+test_nested_wildcard_file_uses_parent_namespace() {
+    setup_tmp
+    mkdir -p "$T/src/gamma/one" "$T/staging"
+    printf 'readme\n' >"$T/src/gamma/one/readme.md"
+    write_env "$T/env" "BACKUPS_GAMMA_*_*=$T/src/gamma"
+    export MOCK_LOG="$T/backups.log"
+    export MOCK_SOURCE_LOG="$T/sources.log"
+    export MOCK_EXISTING=""
+    export TMPDIR="$T/staging"
+
+    run_client all
+
+    assert_eq 0 "$(<"$T/status")" "nested wildcard file backup should succeed"
+    assert_eq 1 "$(line_count)" "the nested file should be backed up"
+    assert_eq "gamma-one-readme.md" "$(backup_ids)"
+    assert_contains "$(source_records)" "ns/gamma/one/gamma-one-readme.md|dir|$T/staging/pbs-file."
+    assert_contains "$(source_records)" "|readme.md "
+    assert_staging_empty
+}
+
+test_dry_run_file_does_not_stage() {
+    setup_tmp
+    mkdir -p "$T/src/gamma" "$T/staging"
+    printf 'cover\n' >"$T/src/gamma/cover.jpg"
+    write_env "$T/env" "BACKUPS_GAMMA_*=$T/src/gamma"
+    export MOCK_LOG="$T/backups.log"
+    export MOCK_SOURCE_LOG="$T/sources.log"
+    export MOCK_EXISTING=""
+    export TMPDIR="$T/staging"
+
+    run_client all --dry-run
+
+    assert_eq 0 "$(<"$T/status")" "dry run should succeed"
+    assert_eq 0 "$(line_count)" "dry run must not upload anything"
+    assert_contains "$(<"$T/out.txt")" "[DRY RUN] Would back up file: ns/gamma/gamma-cover.jpg"
+    assert_staging_empty
+    [[ ! -s "$MOCK_SOURCE_LOG" ]] || fail "dry run must not stage files"
+}
+
+test_file_temp_dir_removed_after_failure() {
+    setup_tmp
+    mkdir -p "$T/src" "$T/staging"
+    printf 'broken\n' >"$T/src/broken.bin"
+    write_env "$T/env" "BACKUPS_BROKEN=$T/src/broken.bin"
+    export MOCK_LOG="$T/backups.log"
+    export MOCK_SOURCE_LOG="$T/sources.log"
+    export MOCK_EXISTING=""
+    export MOCK_FAIL_IDS="broken"
+    export TMPDIR="$T/staging"
+
+    run_client all
+
+    assert_eq 1 "$(<"$T/status")" "a failed file backup should fail the run"
+    assert_contains "$(source_records)" "|broken.bin " \
+        "the file should have been staged before the failure"
+    assert_staging_empty
+}
+
+test_file_copy_fallback_when_hardlink_fails() {
+    setup_tmp
+    mkdir -p "$T/bin" "$T/src" "$T/staging"
+    printf '#!/usr/bin/env bash\nexit 1\n' >"$T/bin/ln"
+    chmod +x "$T/bin/ln"
+    printf 'data\n' >"$T/src/data.bin"
+    write_env "$T/env" "BACKUPS_DATA=$T/src/data.bin"
+    export MOCK_LOG="$T/backups.log"
+    export MOCK_SOURCE_LOG="$T/sources.log"
+    export MOCK_EXISTING=""
+    export TMPDIR="$T/staging"
+    export PATH="$T/bin:$PATH"
+
+    run_client all
+
+    assert_eq 0 "$(<"$T/status")" "copy fallback should allow the backup to succeed"
+    assert_eq 1 "$(line_count)" "the file should be backed up"
+    assert_contains "$(source_records)" "|data.bin " \
+        "the copied file should be present in the staged directory"
+    assert_staging_empty
 }
 
 test_missing_mode_with_nothing_missing_is_a_noop() {
@@ -207,7 +386,7 @@ test_no_backup_entries_is_a_noop() {
 write_fake_job() {
     cat >"$T/job.sh" <<'EOF'
 #!/usr/bin/env bash
-printf '%s\n' "$BACKUP_MODE" >"$OUT_FILE"
+printf '%s %s\n' "$BACKUP_MODE" "${DRY_RUN:-0}" >"$OUT_FILE"
 EOF
     chmod +x "$T/job.sh"
 }
@@ -220,7 +399,7 @@ test_job_run_passes_all_mode() {
     run_job run --foreground
 
     assert_eq 0 "$(<"$T/status")" "run --foreground should succeed"
-    assert_eq "all" "$(<"$OUT_FILE")" "run should pass BACKUP_MODE=all"
+    assert_eq "all 0" "$(<"$OUT_FILE")" "run should pass BACKUP_MODE=all"
 }
 
 test_job_run_missing_passes_missing_mode() {
@@ -231,7 +410,30 @@ test_job_run_missing_passes_missing_mode() {
     run_job run-missing --foreground
 
     assert_eq 0 "$(<"$T/status")" "run-missing --foreground should succeed"
-    assert_eq "missing" "$(<"$OUT_FILE")" "run-missing should pass BACKUP_MODE=missing"
+    assert_eq "missing 0" "$(<"$OUT_FILE")" "run-missing should pass BACKUP_MODE=missing"
+}
+
+test_job_run_forwards_dry_run() {
+    setup_tmp
+    write_fake_job
+    export OUT_FILE="$T/mode.txt"
+
+    run_job run --dry-run --foreground
+
+    assert_eq 0 "$(<"$T/status")" "run --dry-run should succeed"
+    assert_eq "all 1" "$(<"$OUT_FILE")" "run --dry-run should pass DRY_RUN=1"
+}
+
+test_job_run_missing_forwards_dry_run() {
+    setup_tmp
+    write_fake_job
+    export OUT_FILE="$T/mode.txt"
+
+    run_job run-missing --dry-run --foreground
+
+    assert_eq 0 "$(<"$T/status")" "run-missing --dry-run should succeed"
+    assert_eq "missing 1" "$(<"$OUT_FILE")" \
+        "run-missing --dry-run should pass BACKUP_MODE=missing and DRY_RUN=1"
 }
 
 test_job_rejects_bad_option() {
@@ -291,6 +493,59 @@ EOF
 }
 
 #######################################
+# run.sh (Docker wrapper)
+#######################################
+
+test_run_sh_runs_all_in_docker() {
+    setup_tmp
+
+    run_docker_wrapper
+
+    assert_eq 0 "$(<"$T/status")" "run.sh should succeed"
+    assert_contains "$(<"$T/docker.log")" \
+        "compose --env-file compose.env run --rm backup run --foreground"
+}
+
+test_run_sh_runs_missing_in_docker() {
+    setup_tmp
+
+    run_docker_wrapper run-missing
+
+    assert_eq 0 "$(<"$T/status")" "run.sh run-missing should succeed"
+    assert_contains "$(<"$T/docker.log")" \
+        "compose --env-file compose.env run --rm backup run-missing --foreground"
+}
+
+test_run_sh_runs_all_dry_run_in_docker() {
+    setup_tmp
+
+    run_docker_wrapper run --dry-run
+
+    assert_eq 0 "$(<"$T/status")" "run.sh run --dry-run should succeed"
+    assert_contains "$(<"$T/docker.log")" \
+        "compose --env-file compose.env run --rm backup run --foreground --dry-run"
+}
+
+test_run_sh_runs_missing_dry_run_in_docker() {
+    setup_tmp
+
+    run_docker_wrapper run-missing --dry-run
+
+    assert_eq 0 "$(<"$T/status")" "run.sh run-missing --dry-run should succeed"
+    assert_contains "$(<"$T/docker.log")" \
+        "compose --env-file compose.env run --rm backup run-missing --foreground --dry-run"
+}
+
+test_run_sh_rejects_unknown_command() {
+    setup_tmp
+
+    run_docker_wrapper bogus
+
+    assert_eq 1 "$(<"$T/status")" "an unknown command should exit 1"
+    assert_contains "$(<"$T/out.txt")" "run-missing"
+}
+
+#######################################
 # runner
 #######################################
 
@@ -312,6 +567,14 @@ run_case() {
 
 run_case "client: all mode runs missing backups first" test_all_mode_runs_missing_first
 run_case "client: missing mode runs only missing backups" test_missing_mode_runs_only_missing
+run_case "client: dry run lists all without uploading" test_dry_run_lists_all_without_uploading
+run_case "client: dry run missing mode lists only missing" test_dry_run_missing_mode_lists_only_missing
+run_case "client: wildcard backs up files via temp dir" test_wildcard_backs_up_files_via_temp_dir
+run_case "client: plain file entry is staged" test_plain_file_entry_is_staged
+run_case "client: nested wildcard file uses parent namespace" test_nested_wildcard_file_uses_parent_namespace
+run_case "client: dry run file does not stage" test_dry_run_file_does_not_stage
+run_case "client: file temp dir removed after failure" test_file_temp_dir_removed_after_failure
+run_case "client: file copy fallback when hardlink fails" test_file_copy_fallback_when_hardlink_fails
 run_case "client: missing mode with nothing missing is a noop" test_missing_mode_with_nothing_missing_is_a_noop
 run_case "client: lookup failure is treated as missing" test_lookup_failure_is_treated_as_missing
 run_case "client: invalid BACKUP_MODE is rejected" test_invalid_backup_mode_is_rejected
@@ -319,10 +582,17 @@ run_case "client: missing source warns and fails all mode" test_missing_source_w
 run_case "client: no BACKUPS_* entries is a noop" test_no_backup_entries_is_a_noop
 run_case "job: run passes all mode" test_job_run_passes_all_mode
 run_case "job: run-missing passes missing mode" test_job_run_missing_passes_missing_mode
+run_case "job: run forwards dry-run" test_job_run_forwards_dry_run
+run_case "job: run-missing forwards dry-run" test_job_run_missing_forwards_dry_run
 run_case "job: rejects a bad option" test_job_rejects_bad_option
 run_case "job: rejects an unknown command" test_job_rejects_unknown_command
 run_case "job: writes log, status and list" test_job_writes_log_status_and_list
 run_case "job: propagates job failure" test_job_propagates_job_failure
+run_case "run.sh: runs all backups in Docker" test_run_sh_runs_all_in_docker
+run_case "run.sh: runs missing backups in Docker" test_run_sh_runs_missing_in_docker
+run_case "run.sh: runs all dry-run in Docker" test_run_sh_runs_all_dry_run_in_docker
+run_case "run.sh: runs missing dry-run in Docker" test_run_sh_runs_missing_dry_run_in_docker
+run_case "run.sh: rejects an unknown command" test_run_sh_rejects_unknown_command
 
 printf '\n%d passed, %d failed\n' "$PASS" "$FAIL"
 (( FAIL == 0 ))

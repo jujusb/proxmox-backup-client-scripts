@@ -3,6 +3,7 @@
 #   run          Back up everything, starting with the backups that do not
 #                exist on the PBS yet (use --foreground to stay attached)
 #   run-missing  Back up only the entries that have no snapshot on the PBS yet
+#                Use --dry-run with either command to only print what would run
 #   status       Show whether a backup is running and the result of the last one
 #   logs         Show the last lines of the latest log (add -f to follow)
 #   list         List all log files
@@ -64,16 +65,24 @@ follow_log() {
 }
 
 cmd_run() {
-    local backup_mode="$1" mode="${2:-}" stamp log_file pid command_name
+    local backup_mode="$1" foreground=0 dry_run=0 arg stamp log_file pid command_name
+    shift || true
     if [[ "$backup_mode" == "missing" ]]; then
         command_name="run-missing"
     else
         command_name="run"
     fi
-    if [[ -n "$mode" && "$mode" != "--foreground" ]]; then
-        echo "Usage: $SCRIPT_PATH $command_name [--foreground]" >&2
-        return 2
-    fi
+
+    for arg in "$@"; do
+        case "$arg" in
+            --foreground) foreground=1 ;;
+            --dry-run) dry_run=1 ;;
+            *)
+                echo "Usage: $SCRIPT_PATH $command_name [--foreground] [--dry-run]" >&2
+                return 2
+                ;;
+        esac
+    done
 
     if is_running; then
         pid="$(<"$PID_FILE")"
@@ -90,15 +99,15 @@ cmd_run() {
     : > "$log_file"
     ln -sfn "${log_file##*/}" "$LATEST_LOG"
 
-    if [[ "$mode" == "--foreground" ]]; then
+    if (( foreground )); then
         pid="$$"
         printf '%s\n' "$pid" > "$PID_FILE"
-        cmd_worker "$log_file" "$backup_mode" --foreground
+        cmd_worker "$log_file" "$backup_mode" --foreground "$dry_run"
         return $?
     fi
 
     # The worker is detached from this shell; this command follows its log.
-    nohup bash "$SCRIPT_PATH" _worker "$log_file" "$backup_mode" >/dev/null 2>&1 < /dev/null &
+    nohup bash "$SCRIPT_PATH" _worker "$log_file" "$backup_mode" "$dry_run" >/dev/null 2>&1 < /dev/null &
     pid=$!
     printf '%s\n' "$pid" > "$PID_FILE"
     # Handle a worker that exits immediately before its EXIT trap can see the PID file.
@@ -111,7 +120,8 @@ cmd_run() {
 }
 
 cmd_worker() {
-    local log_file="$1" backup_mode="${2:-all}" mode="${3:-}" status=0 old count i
+    local log_file="$1" backup_mode="${2:-all}" mode="${3:-}" dry_run="${4:-0}"
+    local status=0 old count i
 
     # Foreground mode displays output while also recording it to the log.
     if [[ "$mode" == "--foreground" ]]; then
@@ -141,8 +151,8 @@ cmd_worker() {
     }
     trap worker_cleanup EXIT
 
-    log "Job started: $JOB_SCRIPT (mode: $backup_mode, pid $$)"
-    BACKUP_MODE="$backup_mode" bash "$JOB_SCRIPT" || status=$?
+    log "Job started: $JOB_SCRIPT (mode: $backup_mode, dry-run: $dry_run, pid $$)"
+    BACKUP_MODE="$backup_mode" DRY_RUN="$dry_run" bash "$JOB_SCRIPT" || status=$?
     exit "$status"
 }
 
@@ -188,22 +198,22 @@ cmd_list() {
 
 case "${1:-status}" in
     run)
-        [[ $# -le 2 ]] || { echo "Usage: $0 run [--foreground]" >&2; exit 2; }
-        cmd_run all "${2:-}"
+        shift
+        cmd_run all "$@"
         ;;
     run-missing)
-        [[ $# -le 2 ]] || { echo "Usage: $0 run-missing [--foreground]" >&2; exit 2; }
-        cmd_run missing "${2:-}"
+        shift
+        cmd_run missing "$@"
         ;;
     _worker)
-        [[ $# -ge 2 && $# -le 3 ]] || { echo "Internal worker requires a log file." >&2; exit 2; }
-        cmd_worker "$2" "${3:-all}"
+        [[ $# -ge 2 && $# -le 4 ]] || { echo "Internal worker requires a log file." >&2; exit 2; }
+        cmd_worker "$2" "${3:-all}" "" "${4:-0}"
         ;;
     status) cmd_status ;;
     logs)   shift; cmd_logs "$@" ;;
     list)   cmd_list ;;
     *)
-        echo "Usage: $0 {run|run-missing|status|logs [-f|N]|list}"
+        echo "Usage: $0 {run|run-missing} [--foreground] [--dry-run] | status | logs [-f|N] | list"
         exit 1
         ;;
 esac

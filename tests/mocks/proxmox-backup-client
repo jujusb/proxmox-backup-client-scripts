@@ -4,6 +4,7 @@
 #   MOCK_FAIL_LOOKUPS  set to 1 to make snapshot lookups fail
 #   MOCK_FAIL_IDS    space separated backup ids whose backup should fail
 #   MOCK_LOG         file that records every attempted backup as "<ns>/<id>"
+#   MOCK_SOURCE_LOG  file that records "<ns>/<id>|<type>|<source>|<entries>"
 set -Eeuo pipefail
 
 log() {
@@ -36,10 +37,16 @@ case "$cmd" in
         printf '[]\n'
         ;;
     namespace)
-        # namespace create ... always succeeds
+        sub="${1:-}"
+        shift || true
+        if [[ "$sub" == "create" ]]; then
+            printf '%s\n' "${1:-}" >>"${MOCK_NAMESPACE_LOG:-/dev/null}"
+        fi
         exit 0
         ;;
     backup)
+        spec="${1:-}"
+        source_path="${spec#*:}"
         ns="" id=""
         while [[ $# -gt 0 ]]; do
             case "$1" in
@@ -56,6 +63,18 @@ case "$cmd" in
                     ;;
             esac
         done
+        type=missing
+        entries=""
+        if [[ -d "$source_path" ]]; then
+            type=dir
+            entries="$(find "$source_path" -mindepth 1 -maxdepth 1 -printf '%f\n' 2>/dev/null | sort | tr '\n' ' ')"
+        elif [[ -f "$source_path" ]]; then
+            type=file
+        fi
+        if [[ -n "${MOCK_SOURCE_LOG:-}" ]]; then
+            printf '%s|%s|%s|%s\n' "$ns/$id" "$type" "$source_path" "$entries" \
+                >>"$MOCK_SOURCE_LOG"
+        fi
         log "$ns/$id"
         if [[ " ${MOCK_FAIL_IDS:-} " == *" $id "* ]]; then
             echo "mock: backup failed for $id" >&2
